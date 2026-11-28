@@ -241,7 +241,11 @@ class MessageProcessor:
         ## Endgültige Verarbeitung: Normalisieren, im Coordinator aktualisieren und HA-Status aktualisieren
         
         # Normalisiere den Wert, falls erforderlich
-        value = self._normalize_value(msgvalue)
+        # Keep the watt-hour resolution of the accumulated electrical meter.
+        if msgname == "NASA_OUTDOOR_CONTROL_WATTMETER_ALL_UNIT_ACCUM":
+            value = msgvalue
+        else:
+            value = self._normalize_value(msgvalue)
         payload = {"value": value, "nasa_name": msgname}
 
         # Füge nasa_last_seen hinzu, wenn force_refresh aktiviert ist
