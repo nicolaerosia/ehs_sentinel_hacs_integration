@@ -92,6 +92,15 @@ class DerivedSensorTests(unittest.IsolatedAsyncioTestCase):
         self.processor._get_platform = Mock(return_value="sensor")
         self.processor.protocol_message = self.protocol_message
 
+    async def test_accumulated_electrical_energy_keeps_watt_hour_resolution(self):
+        self.enable_protocol_processing()
+        counter = "NASA_OUTDOOR_CONTROL_WATTMETER_ALL_UNIT_ACCUM"
+
+        for value in (13972.505, 13972.506):
+            await self.processor.protocol_message(counter, value)
+            reading = self.processor.coordinator.data["sensor"]["outdoorControlWattmeterAllUnitAccum"]
+            self.assertEqual(reading["value"], value)
+
     async def test_set_counter_value_updates_counter(self):
         self.processor.protocol_message.side_effect = self.record_message
         self.processor._missing_mode_totals.add("NASA_EHSSENTINEL_TOTAL_CONSUMED_POWER_HEAT_MODE")
