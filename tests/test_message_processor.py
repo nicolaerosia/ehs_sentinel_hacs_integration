@@ -101,6 +101,25 @@ class DerivedSensorTests(unittest.IsolatedAsyncioTestCase):
             reading = self.processor.coordinator.data["sensor"]["outdoorControlWattmeterAllUnitAccum"]
             self.assertEqual(reading["value"], value)
 
+    async def test_hydronic_controller_inputs_carry_wire_timestamps(self):
+        self.enable_protocol_processing()
+        inputs = (
+            "NASA_INDOOR_DEFROST_STATUS",
+            "ENUM_IN_STATE_THERMO",
+            "NASA_INDOOR_WATER_IN_TEMP",
+            "NASA_INDOOR_WATER_OUT_TEMP",
+            "VAR_IN_FLOW_SENSOR_CALC",
+        )
+
+        for name in (*inputs, "NASA_OUTDOOR_OUT_TEMP"):
+            await self.processor.protocol_message(name, 1)
+
+        readings = self.processor.coordinator.data["sensor"]
+        for name in inputs:
+            with self.subTest(name=name):
+                self.assertIn("nasa_last_seen", readings[self.processor._normalize_name(name)])
+        self.assertNotIn("nasa_last_seen", readings[self.processor._normalize_name("NASA_OUTDOOR_OUT_TEMP")])
+
     async def test_set_counter_value_updates_counter(self):
         self.processor.protocol_message.side_effect = self.record_message
         self.processor._missing_mode_totals.add("NASA_EHSSENTINEL_TOTAL_CONSUMED_POWER_HEAT_MODE")

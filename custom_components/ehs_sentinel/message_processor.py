@@ -250,7 +250,17 @@ class MessageProcessor:
 
         # Füge nasa_last_seen hinzu, wenn force_refresh aktiviert ist
         if self.coordinator.force_refresh or (msgname.startswith("NASA_EHSSENTINEL_") or 
-                                              msgname in ('LVAR_IN_MINUTES_ACTIVE', 'NASA_OUTDOOR_CONTROL_WATTMETER_ALL_UNIT_ACCUM', 'LVAR_IN_TOTAL_GENERATED_POWER', 'NASA_DHW_VALVE')):
+                                              msgname in (
+                                                  'LVAR_IN_MINUTES_ACTIVE',
+                                                  'NASA_OUTDOOR_CONTROL_WATTMETER_ALL_UNIT_ACCUM',
+                                                  'LVAR_IN_TOTAL_GENERATED_POWER',
+                                                  'NASA_DHW_VALVE',
+                                                  'NASA_INDOOR_DEFROST_STATUS',
+                                                  'ENUM_IN_STATE_THERMO',
+                                                  'NASA_INDOOR_WATER_IN_TEMP',
+                                                  'NASA_INDOOR_WATER_OUT_TEMP',
+                                                  'VAR_IN_FLOW_SENSOR_CALC',
+                                              )):
             payload["nasa_last_seen"] = datetime.fromisoformat(dt).isoformat(timespec="seconds")
 
         # Aktualisiere die Daten im Coordinator
