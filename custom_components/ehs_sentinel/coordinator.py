@@ -16,7 +16,7 @@ from .message_processor import MessageProcessor
 from .message_producer import MessageProducer
 from .structure_decoder import decode_structure
 from .nasa_packet import NASAPacket, AddressClassEnum 
-from .const import DOMAIN, DEVICE_ID, PLATFORM_SENSOR, PLATFORM_NUMBER, PLATFORM_SWITCH, PLATFORM_BINARY_SENSOR, PLATFORM_SELECT, LEGACY_INSTANCE_NAME, CONF_NAMING_SCHEME, NAMING_SCHEME_LEGACY
+from .const import DOMAIN, FILES_DIR, DEVICE_ID, PLATFORM_SENSOR, PLATFORM_NUMBER, PLATFORM_SWITCH, PLATFORM_BINARY_SENSOR, PLATFORM_SELECT, LEGACY_INSTANCE_NAME, CONF_NAMING_SCHEME, NAMING_SCHEME_LEGACY
 from logging.handlers import TimedRotatingFileHandler
 from pathlib import Path
 
@@ -466,7 +466,7 @@ class EHSSentinelCoordinator(DataUpdateCoordinator):
     
     def _setup_packet_logger_sync(self):
         log_dir = Path(
-            self.hass.config.path("www", DOMAIN, "logs")
+            self.hass.config.path(*FILES_DIR)
         )
         log_dir.mkdir(parents=True, exist_ok=True)
 

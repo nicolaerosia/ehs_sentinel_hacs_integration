@@ -367,7 +367,7 @@ export_fsv_file:
             integration: ehs_sentinel
     file_name:
       required: true
-      description: The name of the FSV file to export, including the .yaml extension. Files will be saved in the www/ehs_sentinel/logs directory.
+      description: The name of the FSV file to export, including the .yaml extension. Files will be saved in the config/ehs_sentinel/logs directory.
       example: "backup_fsv.yaml"
       default: "backup_fsv.yaml"
       selector:
@@ -385,7 +385,7 @@ import_fsv_file:
             integration: ehs_sentinel
     file_name:
       required: true
-      description: The name of the FSV file to import, including the .yaml extension. Ensure the file is located in the www/ehs_sentinel/logs directory.
+      description: The name of the FSV file to import, including the .yaml extension. Ensure the file is located in the config/ehs_sentinel/logs directory.
       example: "backup_fsv.yaml"
       default: "backup_fsv.yaml"
       selector:

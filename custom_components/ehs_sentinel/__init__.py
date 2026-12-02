@@ -10,7 +10,7 @@ import homeassistant.helpers.config_validation as cv
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import device_registry as dr
 from homeassistant.exceptions import ServiceValidationError
-from .const import DOMAIN, CONF_NAMING_SCHEME, LEGACY_INSTANCE_NAME, NAMING_SCHEME_LEGACY
+from .const import DOMAIN, FILES_DIR, CONF_NAMING_SCHEME, LEGACY_INSTANCE_NAME, NAMING_SCHEME_LEGACY
 from .nasa_packet import AddressClassEnum
 from pathlib import Path
 
@@ -357,7 +357,7 @@ async def async_export_fsv_file_service(call: ServiceCall):
     file_name = call.data.get("file_name")
     coordinator = _resolve_coordinator_from_call(call)
     log_dir = Path(
-            coordinator.hass.config.path("www", DOMAIN, "logs")
+            coordinator.hass.config.path(*FILES_DIR)
         )
     _LOGGER.info(f"Service Action Call: Export FSV File {log_dir / file_name}")
 
@@ -386,7 +386,7 @@ async def async_import_fsv_file_service(call: ServiceCall) -> ServiceResponse:
     coordinator = _resolve_coordinator_from_call(call)
    
     log_dir = Path(
-            coordinator.hass.config.path("www", DOMAIN, "logs")
+            coordinator.hass.config.path(*FILES_DIR)
         )
     _LOGGER.info(f"Service Action Call: Import FSV File {log_dir / file_name}")
     if os.path.isfile(log_dir / file_name):

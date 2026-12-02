@@ -284,7 +284,7 @@ Exports FSV settings to YAML.
 Saved to:
 
 ```text
-www/ehs_sentinel/logs
+config/ehs_sentinel/logs
 ```
 
 ![Export FSV](ressources/images/ServiceExportFSV.png)

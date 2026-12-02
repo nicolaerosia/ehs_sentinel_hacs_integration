@@ -147,7 +147,7 @@
     },
     "import_fsv_file": {
       "name": "FSV-Datei importieren",
-      "description": "Importiert eine FSV-Datei in den EHS-Sentinel-Dienst. Dateien werden im Verzeichnis www/ehs_sentinel/logs gesucht. Stelle sicher, dass du einen gültigen Dateinamen angibst.",
+      "description": "Importiert eine FSV-Datei in den EHS-Sentinel-Dienst. Dateien werden im Verzeichnis config/ehs_sentinel/logs gesucht. Stelle sicher, dass du einen gültigen Dateinamen angibst.",
       "fields": {
         "device_id": {
           "name": "Geraet",
@@ -179,7 +179,7 @@
     },
     "export_fsv_file": {
       "name": "FSV-Datei exportieren",
-      "description": "Exportiert die aktuelle Konfiguration des EHS-Sentinel-Dienstes in eine FSV-Datei. Stelle sicher, dass du einen gültigen Dateinamen angibst. Datein werden im Verzeichnis www/ehs_sentinel/logs gespeichert.",
+      "description": "Exportiert die aktuelle Konfiguration des EHS-Sentinel-Dienstes in eine FSV-Datei. Stelle sicher, dass du einen gültigen Dateinamen angibst. Datein werden im Verzeichnis config/ehs_sentinel/logs gespeichert.",
       "fields": {
         "device_id": {
           "name": "Geraet",
