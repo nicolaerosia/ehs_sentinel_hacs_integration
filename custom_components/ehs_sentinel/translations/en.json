@@ -147,7 +147,7 @@
     },
     "import_fsv_file": {
       "name": "Import FSV File",
-      "description": "Import an FSV file to update the EHS Sentinel configuration. The file must be in the Home Assistant config/www/ehs_sentinel/logs directory.",
+      "description": "Import an FSV file to update the EHS Sentinel configuration. The file must be in the Home Assistant config/ehs_sentinel/logs directory.",
       "fields": {
         "device_id": {
           "name": "Device",
@@ -155,7 +155,7 @@
         },
         "file_name": {
           "name": "File Name",
-          "description": "Name of the FSV file to import (e.g., config_fsv.yaml). The file must be located in the Home Assistant config/www/ehs_sentinel/logs directory."
+          "description": "Name of the FSV file to import (e.g., config_fsv.yaml). The file must be located in the Home Assistant config/ehs_sentinel/logs directory."
         }
       }
     },
@@ -179,7 +179,7 @@
     },
     "export_fsv_file": {
       "name": "Export FSV File",
-      "description": "Export the current EHS Sentinel configuration to an FSV file. The file will be saved in the Home Assistant config/www/ehs_sentinel/logs directory.",
+      "description": "Export the current EHS Sentinel configuration to an FSV file. The file will be saved in the Home Assistant config/ehs_sentinel/logs directory.",
       "fields": {
         "device_id": {
           "name": "Device",
@@ -187,7 +187,7 @@
         },
         "file_name": {
           "name": "File Name",
-          "description": "Name of the FSV file to export (e.g., my_config.fsv). The file will be saved in the Home Assistant config/www/ehs_sentinel/logs directory."
+          "description": "Name of the FSV file to export (e.g., my_config.fsv). The file will be saved in the Home Assistant config/ehs_sentinel/logs directory."
         }
       }
     }

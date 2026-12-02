@@ -1,4 +1,7 @@
 DOMAIN = "ehs_sentinel"
+# Packet logs and FSV files, under the Home Assistant config folder. Not www/,
+# which Home Assistant serves without authentication at /local/.
+FILES_DIR = (DOMAIN, "logs")
 DEVICE_ID = "samsung_ehssentinel"
 CONF_NAMING_SCHEME = "naming_scheme"
 NAMING_SCHEME_LEGACY = "legacy"
