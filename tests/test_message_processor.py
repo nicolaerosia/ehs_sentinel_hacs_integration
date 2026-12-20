@@ -128,10 +128,12 @@ class DerivedSensorTests(unittest.IsolatedAsyncioTestCase):
 
         await self.processor.set_counter_value("NASA_EHSSENTINEL_START_COUNTER", 987.0)
         await self.processor.set_counter_value("NASA_EHSSENTINEL_TOTAL_CONSUMED_POWER_HEAT_MODE", 1234.567)
+        await self.processor.set_counter_value("NASA_EHSSENTINEL_TOTAL_MINUTES_ACTIVE_HEAT_MODE", 45.678)
 
         self.assertEqual(self.processor.value_store["NASA_EHSSENTINEL_START_COUNTER"]["val"], 987)
         self.assertIsInstance(self.processor.value_store["NASA_EHSSENTINEL_START_COUNTER"]["val"], int)
-        self.assertEqual(self.processor.value_store["NASA_EHSSENTINEL_TOTAL_CONSUMED_POWER_HEAT_MODE"]["val"], 1234.57)
+        self.assertEqual(self.processor.value_store["NASA_EHSSENTINEL_TOTAL_CONSUMED_POWER_HEAT_MODE"]["val"], 1234.567)
+        self.assertEqual(self.processor.value_store["NASA_EHSSENTINEL_TOTAL_MINUTES_ACTIVE_HEAT_MODE"]["val"], 45.68)
         self.assertNotIn("NASA_EHSSENTINEL_TOTAL_CONSUMED_POWER_HEAT_MODE", self.processor._missing_mode_totals)
 
     async def test_set_counter_value_rejects_non_counter(self):
@@ -510,8 +512,9 @@ class DerivedSensorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.processor.value_store[dhw]["val"], 100)
         self.assertEqual(self.processor.value_store[heat]["val"], 101)
         self.assertEqual(self.processor.value_store[daily_dhw]["val"], 0)
-        self.assertEqual(self.processor.value_store[daily_heat]["val"], 1)
-        self.assertEqual(self.processor.value_store[daily]["val"], 1)
+        # 47419 s of 47479 s fall in the new day -> 0.999 kWh at 0.001 kWh resolution.
+        self.assertEqual(self.processor.value_store[daily_heat]["val"], 0.999)
+        self.assertEqual(self.processor.value_store[daily]["val"], 0.999)
 
     async def test_meter_rollback_is_ignored_then_positive_deltas_resume(self):
         self.restore_mode_totals()
@@ -905,6 +908,371 @@ class DerivedSensorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.processor.value_store["NASA_EHSSENTINEL_TOTAL_GENERATED_POWER_HEAT_MODE"]["val"], 300)
         self.assertIsNone(self.processor.value_store["NASA_EHSSENTINEL_TOTAL_COP_HEAT_MODE"]["val"])
         self.processor._logger.error.assert_not_called()
+
+    async def test_repeated_small_electrical_increments_preserve_milli_kwh_precision(self):
+        self.enable_protocol_processing()
+        source = "NASA_OUTDOOR_CONTROL_WATTMETER_ALL_UNIT_ACCUM"
+        targets = self.delta_sources[source]
+        start_dt = datetime(2026, 12, 19, 0, 1, 0)
+        self.processor.value_store = {
+            source: {"val": 14432.729, "dt": start_dt.isoformat()},
+            "NASA_DHW_VALVE": {"val": "ROOM", "dt": start_dt.isoformat()},
+            "ENUM_IN_FSV_3011": {"val": "one", "dt": start_dt.isoformat()},
+            **{key: {"val": 367.900 if key == targets[1] else (76.110 if key == targets[0] else 0.0), "dt": start_dt.isoformat()}
+               for key in targets},
+        }
+        self.processor.dhw_power_store = {"val": "OFF", "dt": start_dt.isoformat()}
+        self.processor.last_dt = start_dt.isoformat()
+
+        increments = [0.006] * 50 + [0.007] * 20 + [0.001] * 10  # exact sum = 0.450 kWh
+        current_dt = start_dt
+        current_val = 14432.729
+        clock = Mock(wraps=datetime)
+        with patch.dict(self.namespace, {"datetime": clock}):
+            for inc in increments:
+                current_dt = current_dt + timedelta(seconds=44)
+                current_val = round(current_val + inc, 3)
+                clock.now.return_value = current_dt
+                await self.processor.protocol_message(source, current_val)
+
+            sensors = self.processor.coordinator.data["sensor"]
+            self.assertEqual(sensors[self.processor._normalize_name(targets[4])]["value"], 0.45)
+            self.assertEqual(sensors[self.processor._normalize_name(targets[3])]["value"], 0.45)
+            self.assertEqual(sensors[self.processor._normalize_name(targets[2])]["value"], 0.0)
+            self.assertEqual(sensors[self.processor._normalize_name(targets[1])]["value"], 368.35)
+            self.assertEqual(sensors[self.processor._normalize_name(targets[0])]["value"], 76.11)
+
+            # Single +0.006 kWh step publishes 0.006 (not 0.01) to coordinator data.
+            clock.now.return_value = current_dt + timedelta(seconds=44)
+            await self.processor.protocol_message(source, round(current_val + 0.006, 3))
+            self.assertEqual(sensors[self.processor._normalize_name(targets[4])]["value"], 0.456)
+            self.assertEqual(sensors[self.processor._normalize_name(targets[3])]["value"], 0.456)
+            self.assertEqual(sensors[self.processor._normalize_name(targets[1])]["value"], 368.356)
+
+    async def test_carried_fractions_across_repeated_mode_splits_preserve_exact_total(self):
+        self.enable_protocol_processing()
+        source = "NASA_OUTDOOR_CONTROL_WATTMETER_ALL_UNIT_ACCUM"
+        targets = self.delta_sources[source]
+        t = datetime(2026, 12, 19, 10, 0, 0)
+        self.processor.value_store = {
+            source: {"val": 10.000, "dt": t.isoformat()},
+            "NASA_DHW_VALVE": {"val": "ROOM", "dt": t.isoformat()},
+            "ENUM_IN_FSV_3011": {"val": "one", "dt": t.isoformat()},
+            **{key: {"val": 0.0, "dt": t.isoformat()} for key in targets},
+        }
+        self.processor.dhw_power_store = {"val": "OFF", "dt": t.isoformat()}
+        self.processor.last_dt = t.isoformat()
+
+        clock = Mock(wraps=datetime)
+        val = 10.000
+        with patch.dict(self.namespace, {"datetime": clock}):
+            for _ in range(10):
+                # 6 s ROOM, 4 s TANK over 10 s for +0.001 kWh (0.4 Wh DHW, 0.6 Wh HEAT).
+                clock.now.return_value = t + timedelta(seconds=6)
+                await self.processor.protocol_message("NASA_DHW_VALVE", "TANK")
+                t = t + timedelta(seconds=10)
+                val = round(val + 0.001, 3)
+                clock.now.return_value = t
+                await self.processor.protocol_message(source, val)
+                clock.now.return_value = t + timedelta(seconds=1)
+                await self.processor.protocol_message("NASA_DHW_VALVE", "ROOM")
+                t = t + timedelta(seconds=2)
+                clock.now.return_value = t
+                await self.processor.protocol_message(source, val)  # repeated report advances clock
+                dhw = self.processor.value_store[targets[0]]["val"]
+                heat = self.processor.value_store[targets[1]]["val"]
+                self.assertEqual(round(dhw + heat, 3), round(val - 10.000, 3))
+
+        self.assertEqual(self.processor.value_store[targets[0]]["val"], 0.004)
+        self.assertEqual(self.processor.value_store[targets[1]]["val"], 0.006)
+        self.assertEqual(self.processor.value_store[targets[2]]["val"], 0.004)
+        self.assertEqual(self.processor.value_store[targets[3]]["val"], 0.006)
+        self.assertEqual(self.processor.value_store[targets[4]]["val"], 0.010)
+
+    async def test_worked_example_split_and_independent_heat_clock(self):
+        self.enable_protocol_processing()
+        elec_src = "NASA_OUTDOOR_CONTROL_WATTMETER_ALL_UNIT_ACCUM"
+        heat_src = "LVAR_IN_TOTAL_GENERATED_POWER"
+        start = datetime(2026, 12, 19, 12, 59, 50)
+        self.processor.value_store = {
+            elec_src: {"val": 10.000, "dt": start.isoformat()},
+            heat_src: {"val": 50.000, "dt": start.isoformat()},
+            "NASA_DHW_VALVE": {"val": "ROOM", "dt": start.isoformat()},
+            "ENUM_IN_FSV_3011": {"val": "one", "dt": start.isoformat()},
+            **{key: {"val": 0.0, "dt": start.isoformat()} for key in self.delta_sources[elec_src]},
+            **{key: {"val": 0.0, "dt": start.isoformat()} for key in self.delta_sources[heat_src]},
+        }
+        self.processor.dhw_power_store = {"val": "OFF", "dt": start.isoformat()}
+        self.processor.last_dt = start.isoformat()
+
+        clock = Mock(wraps=datetime)
+        with patch.dict(self.namespace, {"datetime": clock}):
+            clock.now.return_value = datetime(2026, 12, 19, 13, 0, 6)
+            await self.processor.protocol_message("NASA_DHW_VALVE", "TANK")
+            clock.now.return_value = datetime(2026, 12, 19, 13, 0, 10)
+            await self.processor.protocol_message(elec_src, 10.012)
+            clock.now.return_value = datetime(2026, 12, 19, 13, 0, 20)
+            await self.processor.protocol_message(heat_src, 50.048)
+
+        # Electricity: 16 s ROOM (0.010), 4 s TANK (0.002), total 0.012.
+        self.assertEqual(self.processor.value_store["NASA_EHSSENTINEL_DAILY_CONSUMED_POWER"]["val"], 0.012)
+        self.assertEqual(self.processor.value_store["NASA_EHSSENTINEL_DAILY_CONSUMED_POWER_HEAT_MODE"]["val"], 0.010)
+        self.assertEqual(self.processor.value_store["NASA_EHSSENTINEL_DAILY_CONSUMED_POWER_DHW_MODE"]["val"], 0.002)
+        # Heat clock independent: 16 s ROOM (0.026), 14 s TANK (0.022), total 0.048.
+        self.assertEqual(self.processor.value_store["NASA_EHSSENTINEL_DAILY_GENERATED_POWER"]["val"], 0.048)
+        self.assertEqual(self.processor.value_store["NASA_EHSSENTINEL_DAILY_GENERATED_POWER_HEAT_MODE"]["val"], 0.026)
+        self.assertEqual(self.processor.value_store["NASA_EHSSENTINEL_DAILY_GENERATED_POWER_DHW_MODE"]["val"], 0.022)
+        # Daily COPs match counter ratios.
+        self.assertEqual(self.processor.value_store["NASA_EHSSENTINEL_DAILY_COP"]["val"], 4.0)
+        self.assertEqual(self.processor.value_store["NASA_EHSSENTINEL_DAILY_COP_HEAT_MODE"]["val"], 2.6)
+        self.assertEqual(self.processor.value_store["NASA_EHSSENTINEL_DAILY_COP_DHW_MODE"]["val"], 11.0)
+
+    async def test_midnight_split_preserves_milli_kwh_precision(self):
+        self.enable_protocol_processing()
+        source = "NASA_OUTDOOR_CONTROL_WATTMETER_ALL_UNIT_ACCUM"
+        targets = self.delta_sources[source]
+        old_dt = "2026-12-18T23:59:33"
+        self.processor.value_store = {
+            source: {"val": 14432.729, "dt": old_dt},
+            "NASA_DHW_VALVE": {"val": "ROOM", "dt": old_dt},
+            "ENUM_IN_FSV_3011": {"val": "one", "dt": old_dt},
+            **{key: {"val": 367.900 if key == targets[1] else (76.110 if key == targets[0] else 10.0), "dt": old_dt}
+               for key in targets},
+        }
+        self.processor.dhw_power_store = {"val": "OFF", "dt": old_dt}
+        self.processor.last_dt = old_dt
+        clock = Mock(wraps=datetime)
+        clock.now.return_value = datetime(2026, 12, 19, 0, 0, 17)
+
+        with patch.dict(self.namespace, {"datetime": clock}):
+            await self.processor.protocol_message(source, 14432.736)
+
+        # 7 Wh over 44 s: 17 s today -> 2.70 Wh -> 0.003 kWh today; full 0.007 kWh on total.
+        self.assertEqual(self.processor.value_store[targets[1]]["val"], 367.907)
+        self.assertEqual(self.processor.value_store[targets[4]]["val"], 0.003)
+        self.assertEqual(self.processor.value_store[targets[3]]["val"], 0.003)
+        self.assertEqual(self.processor.value_store[targets[2]]["val"], 0.0)
+
+    async def test_restart_restores_valve_and_fsv3011_without_dropping_delta_or_faking_switch(self):
+        self.enable_protocol_processing()
+        source = "NASA_OUTDOOR_CONTROL_WATTMETER_ALL_UNIT_ACCUM"
+        targets = self.delta_sources[source]
+        self.processor.coordinator.data["select"] = {
+            self.processor._normalize_name("ENUM_IN_FSV_3011"): {"value": "one", "seen_once": True},
+        }
+        self.processor.coordinator.data["sensor"].update({
+            self.processor._normalize_name("NASA_DHW_VALVE"): {
+                "value": "TANK", "nasa_last_seen": "2026-12-15T13:08:07", "seen_once": True,
+            },
+            self.processor._normalize_name(source): {
+                "value": 14359.854, "nasa_last_seen": "2026-12-15T13:09:02", "seen_once": True,
+            },
+            self.processor._normalize_name(targets[0]): {
+                "value": 63.470, "nasa_last_seen": "2026-12-15T13:09:02", "seen_once": True,
+            },
+            self.processor._normalize_name(targets[1]): {
+                "value": 309.010, "nasa_last_seen": "2026-12-15T13:09:02", "seen_once": True,
+            },
+            self.processor._normalize_name(targets[2]): {
+                "value": 2.660, "nasa_last_seen": "2026-12-15T13:09:02", "seen_once": True,
+            },
+            self.processor._normalize_name(targets[3]): {
+                "value": 12.020, "nasa_last_seen": "2026-12-15T13:09:02", "seen_once": True,
+            },
+            self.processor._normalize_name(targets[4]): {
+                "value": 14.680, "nasa_last_seen": "2026-12-15T13:09:02", "seen_once": True,
+            },
+        })
+        # Startup clock (13:09:57) is between restored meter (13:09:02) and first live packet (13:10:30).
+        self.processor.dhw_power_store = {"val": "OFF", "dt": "2026-12-15T13:09:57"}
+        clock = Mock(wraps=datetime)
+        with patch.dict(self.namespace, {"datetime": clock}):
+            clock.now.return_value = datetime(2026, 12, 15, 13, 10, 30)
+            await self.processor.protocol_message(source, 14359.877)
+            clock.now.return_value = datetime(2026, 12, 15, 13, 10, 49)
+            await self.processor.protocol_message("NASA_DHW_VALVE", "TANK")
+            clock.now.return_value = datetime(2026, 12, 15, 13, 11, 14)
+            await self.processor.protocol_message(source, 14359.900)
+            # First switch to ROOM after restart takes effect immediately.
+            clock.now.return_value = datetime(2026, 12, 15, 13, 11, 14)
+            await self.processor.protocol_message("NASA_DHW_VALVE", "ROOM")
+            clock.now.return_value = datetime(2026, 12, 15, 13, 11, 58)
+            await self.processor.protocol_message(source, 14359.910)
+
+        self.assertEqual(self.processor.value_store[targets[0]]["val"], 63.516)  # +0.023 +0.023
+        self.assertEqual(self.processor.value_store[targets[1]]["val"], 309.020)  # +0.010 only after ROOM
+        self.assertEqual(self.processor.value_store[targets[2]]["val"], 2.706)
+        self.assertEqual(self.processor.value_store[targets[3]]["val"], 12.030)
+        self.assertEqual(self.processor.value_store[targets[4]]["val"], 14.736)
+
+    async def test_small_negative_correction_does_not_double_count_on_recovery(self):
+        self.enable_protocol_processing()
+        source = "NASA_OUTDOOR_CONTROL_WATTMETER_ALL_UNIT_ACCUM"
+        targets = self.delta_sources[source]
+        start = datetime(2026, 12, 15, 13, 9, 46)
+        self.processor.value_store = {
+            source: {"val": 14359.877, "dt": start.isoformat()},
+            "NASA_DHW_VALVE": {"val": "ROOM", "dt": start.isoformat()},
+            "ENUM_IN_FSV_3011": {"val": "one", "dt": start.isoformat()},
+            **{key: {"val": 100.0 if key in targets[:2] else 0.0, "dt": start.isoformat()} for key in targets},
+        }
+        self.processor.dhw_power_store = {"val": "OFF", "dt": start.isoformat()}
+        self.processor.last_dt = start.isoformat()
+
+        clock = Mock(wraps=datetime)
+        with patch.dict(self.namespace, {"datetime": clock}):
+            clock.now.return_value = datetime(2026, 12, 15, 13, 10, 4)
+            await self.processor.protocol_message(source, 14359.854)  # -0.023 small dip
+            clock.now.return_value = datetime(2026, 12, 15, 13, 10, 30)
+            await self.processor.protocol_message(source, 14359.877)  # recovery to high-water
+            clock.now.return_value = datetime(2026, 12, 15, 13, 11, 14)
+            await self.processor.protocol_message(source, 14359.900)  # +0.023 true increase
+
+        self.assertEqual(self.processor.value_store[targets[1]]["val"], 100.023)
+        self.assertEqual(self.processor.value_store[targets[4]]["val"], 0.023)
+
+    async def test_dst_autumn_fallback_and_spring_forward_use_true_elapsed_seconds(self):
+        from zoneinfo import ZoneInfo
+
+        tz = ZoneInfo("Europe/Bucharest")
+        source = "NASA_OUTDOOR_CONTROL_WATTMETER_ALL_UNIT_ACCUM"
+        targets = self.delta_sources[source]
+        cases = (
+            (
+                datetime(2026, 3, 29, 2, 59, 50, tzinfo=tz),
+                datetime(2026, 3, 29, 4, 0, 0, tzinfo=tz),
+                datetime(2026, 3, 29, 4, 0, 10, tzinfo=tz),
+            ),
+            (
+                datetime(2026, 10, 25, 3, 59, 50, fold=0, tzinfo=tz),
+                datetime(2026, 10, 25, 3, 0, 0, fold=1, tzinfo=tz),
+                datetime(2026, 10, 25, 3, 0, 10, fold=1, tzinfo=tz),
+            ),
+        )
+        for t0, t_switch, t1 in cases:
+            with self.subTest(t0=t0.isoformat()):
+                self.setUp()
+                self.enable_protocol_processing()
+                self.processor.value_store = {
+                    source: {"val": 10.000, "dt": t0.isoformat()},
+                    "NASA_DHW_VALVE": {"val": "ROOM", "dt": t0.isoformat()},
+                    "ENUM_IN_FSV_3011": {"val": "one", "dt": t0.isoformat()},
+                    **{key: {"val": 0.0, "dt": t0.isoformat()} for key in targets},
+                }
+                self.processor.dhw_power_store = {"val": "OFF", "dt": t0.isoformat()}
+                self.processor.last_dt = t0.isoformat()
+
+                clock = Mock(wraps=datetime)
+                with patch.dict(self.namespace, {"datetime": clock}):
+                    clock.now.return_value = t_switch
+                    await self.processor.protocol_message("NASA_DHW_VALVE", "TANK")
+                    clock.now.return_value = t1
+                    await self.processor.protocol_message(source, 10.010)
+
+                self.assertEqual(self.processor.value_store[targets[0]]["val"], 0.005)
+                self.assertEqual(self.processor.value_store[targets[1]]["val"], 0.005)
+                self.assertEqual(self.processor.value_store[targets[4]]["val"], 0.010)
+
+    async def test_unrestored_valve_after_restart_does_not_fabricate_mode_switch(self):
+        self.enable_protocol_processing()
+        source = "NASA_OUTDOOR_CONTROL_WATTMETER_ALL_UNIT_ACCUM"
+        targets = self.delta_sources[source]
+        self.processor.coordinator.data["select"] = {
+            self.processor._normalize_name("ENUM_IN_FSV_3011"): {"value": "one", "seen_once": True},
+        }
+        old_dt = "2026-12-19T10:00:00+02:00"
+        self.processor.coordinator.data["sensor"].update({
+            self.processor._normalize_name(source): {"value": 100.000, "nasa_last_seen": old_dt, "seen_once": True},
+            **{
+                self.processor._normalize_name(k): {"value": 0.0, "nasa_last_seen": old_dt, "seen_once": True}
+                for k in targets
+            },
+        })
+        # Simulate startup default timestamp between old_dt and first live meter packet without restored valve.
+        startup_dt = "2026-12-19T10:00:30+02:00"
+        self.processor.dhw_power_store = {"val": "OFF", "dt": startup_dt}
+        self.processor._init_dt = startup_dt
+
+        clock = Mock(wraps=datetime)
+        clock.now.return_value = datetime.fromisoformat("2026-12-19T10:01:00+02:00")
+        with patch.dict(self.namespace, {"datetime": clock}):
+            await self.processor.protocol_message(source, 100.020)
+
+        self.assertEqual(self.processor.value_store[targets[0]]["val"], 0.0)
+        self.assertEqual(self.processor.value_store[targets[1]]["val"], 0.020)
+        self.assertEqual(self.processor.value_store[targets[4]]["val"], 0.020)
+
+    async def test_lifetime_cop_and_dhw_tank_run_match_counter_differences(self):
+        self.enable_protocol_processing()
+        elec_src = "NASA_OUTDOOR_CONTROL_WATTMETER_ALL_UNIT_ACCUM"
+        heat_src = "LVAR_IN_TOTAL_GENERATED_POWER"
+        t = datetime(2026, 12, 19, 13, 0, 0)
+        self.processor.value_store = {
+            elec_src: {"val": 100.000, "dt": t.isoformat()},
+            heat_src: {"val": 300.000, "dt": t.isoformat()},
+            "NASA_DHW_VALVE": {"val": "ROOM", "dt": t.isoformat()},
+            "ENUM_IN_FSV_3011": {"val": "one", "dt": t.isoformat()},
+            "NASA_EHSSENTINEL_TOTAL_CONSUMED_POWER_DHW_MODE": {"val": 10.000, "dt": t.isoformat()},
+            "NASA_EHSSENTINEL_TOTAL_CONSUMED_POWER_HEAT_MODE": {"val": 90.000, "dt": t.isoformat()},
+            "NASA_EHSSENTINEL_DAILY_CONSUMED_POWER_DHW_MODE": {"val": 0.0, "dt": t.isoformat()},
+            "NASA_EHSSENTINEL_DAILY_CONSUMED_POWER_HEAT_MODE": {"val": 0.0, "dt": t.isoformat()},
+            "NASA_EHSSENTINEL_DAILY_CONSUMED_POWER": {"val": 0.0, "dt": t.isoformat()},
+            "NASA_EHSSENTINEL_TOTAL_GENERATED_POWER_DHW_MODE": {"val": 20.000, "dt": t.isoformat()},
+            "NASA_EHSSENTINEL_TOTAL_GENERATED_POWER_HEAT_MODE": {"val": 280.000, "dt": t.isoformat()},
+            "NASA_EHSSENTINEL_DAILY_GENERATED_POWER_DHW_MODE": {"val": 0.0, "dt": t.isoformat()},
+            "NASA_EHSSENTINEL_DAILY_GENERATED_POWER_HEAT_MODE": {"val": 0.0, "dt": t.isoformat()},
+            "NASA_EHSSENTINEL_DAILY_GENERATED_POWER": {"val": 0.0, "dt": t.isoformat()},
+        }
+        self.processor.dhw_power_store = {"val": "OFF", "dt": t.isoformat()}
+        self.processor._mode_initialized = True
+        self.processor.last_dt = t.isoformat()
+
+        clock = Mock(wraps=datetime)
+        with patch.dict(self.namespace, {"datetime": clock}):
+            clock.now.return_value = t + timedelta(seconds=10)
+            await self.processor.protocol_message("NASA_DHW_VALVE", "TANK")
+            # Repeated report at valve open establishes exact run start baseline.
+            await self.processor.protocol_message(elec_src, 100.000)
+            await self.processor.protocol_message(heat_src, 300.000)
+            start_dhw_e = self.processor.value_store["NASA_EHSSENTINEL_TOTAL_CONSUMED_POWER_DHW_MODE"]["val"]
+            start_dhw_q = self.processor.value_store["NASA_EHSSENTINEL_TOTAL_GENERATED_POWER_DHW_MODE"]["val"]
+
+            # 10 increments of 0.023 kWh electricity (0.230 kWh) and 0.069 kWh heat (0.690 kWh) during tank run.
+            e_val, q_val = 100.000, 300.000
+            for step in range(1, 11):
+                clock.now.return_value = t + timedelta(seconds=10 + step * 44)
+                e_val = round(e_val + 0.023, 3)
+                q_val = round(q_val + 0.069, 3)
+                await self.processor.protocol_message(elec_src, e_val)
+                await self.processor.protocol_message(heat_src, q_val)
+
+            clock.now.return_value = t + timedelta(seconds=10 + 10 * 44)
+            await self.processor.protocol_message("NASA_DHW_VALVE", "ROOM")
+
+        end_dhw_e = self.processor.value_store["NASA_EHSSENTINEL_TOTAL_CONSUMED_POWER_DHW_MODE"]["val"]
+        end_dhw_q = self.processor.value_store["NASA_EHSSENTINEL_TOTAL_GENERATED_POWER_DHW_MODE"]["val"]
+        self.assertEqual(round(end_dhw_e - start_dhw_e, 3), 0.230)
+        self.assertEqual(round(end_dhw_q - start_dhw_q, 3), 0.690)
+        self.assertEqual(self.processor.value_store["NASA_EHSSENTINEL_DAILY_COP_DHW_MODE"]["val"], 3.0)
+        self.assertEqual(self.processor.value_store["NASA_EHSSENTINEL_TOTAL_COP_DHW_MODE"]["val"], round(20.690 / 10.230, 3))
+        self.assertEqual(self.processor.value_store["NASA_EHSSENTINEL_TOTAL_COP"]["val"], round(300.690 / 100.230, 3))
+
+    def test_now_converts_utc_fallback_instant_to_aware_local_with_positive_elapsed(self):
+        from datetime import timezone as _tz
+
+        before_utc = datetime(2026, 10, 25, 0, 59, 50, tzinfo=_tz.utc)
+        after_utc = datetime(2026, 10, 25, 1, 0, 10, tzinfo=_tz.utc)
+        clock = Mock(wraps=datetime)
+        clock.now.side_effect = [before_utc, after_utc]
+        with patch.dict(self.namespace, {"datetime": clock}):
+            t0 = self.processor._now()
+            t1 = self.processor._now()
+
+        self.assertIsNotNone(t0.tzinfo)
+        self.assertIsNotNone(t1.tzinfo)
+        self.assertEqual(self.processor._elapsed_seconds(t0, t1), 20.0)
+        day_start = self.processor._local_day_start(t1)
+        self.assertEqual((day_start.year, day_start.month, day_start.day, day_start.hour), (t1.year, t1.month, t1.day, 0))
 
 
 if __name__ == "__main__":

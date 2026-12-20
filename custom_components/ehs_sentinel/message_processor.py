@@ -50,6 +50,18 @@ SETTABLE_COUNTERS = INTEGER_COUNTERS + tuple(
     target for targets in DELTA_SOURCES.values() for target in targets
 )
 
+ENERGY_DELTA_SOURCES = (
+    'NASA_OUTDOOR_CONTROL_WATTMETER_ALL_UNIT_ACCUM',
+    'LVAR_IN_TOTAL_GENERATED_POWER',
+)
+
+MILLI_KWH_MESSAGES = frozenset(
+    ENERGY_DELTA_SOURCES
+    + tuple(target for source in ENERGY_DELTA_SOURCES for target in DELTA_SOURCES[source])
+)
+
+COUNTER_RESET_DROP = 0.1
+
 class MessageProcessor:
     """Processes NASA packages and creates sensors in Home Assistant."""
 
@@ -59,7 +71,9 @@ class MessageProcessor:
         self._logger = coordinator._logger
         self.entities = {}
         self.value_store = {}
-        self.dhw_power_store = {'val': 'OFF', 'dt': datetime.now().isoformat()} 
+        init_dt = self._now().isoformat()
+        self.dhw_power_store = {'val': 'OFF', 'dt': init_dt}
+        self._init_dt = init_dt
         self.set_mode = None
         self.last_dt = None
         self.determine_value_store = {}
@@ -69,6 +83,9 @@ class MessageProcessor:
         self._mode_energy_baselines_pending = set()
         self._daily_baselines_pending = set()
         self._mode_history = []
+        self._mode_initialized = False
+        self._split_carry = {}
+        self._preserve_store_on_rollback = set()
         self._cop_operation_status = None
         self._cop_generated_power = None
         self._cop_consumed_power = None
@@ -171,13 +188,15 @@ class MessageProcessor:
             self.coordinator.confirm_read(msgname)
             return
 
-        dt = datetime.now()
+        dt = self._now()
 
         if self.last_dt is not None:
             if datetime.fromisoformat(self.last_dt).date() < dt.date():
                 if self.coordinator.extended_logging:
                     self._logger.info(f"New day detected. Resetting daily counters.")
                 self.last_dt = dt.isoformat()
+                for src in DELTA_SOURCES:
+                    self._split_carry.pop((src, 'daily'), None)
                 for daily_msg in DAILY_MESSAGES:
                     await self.protocol_message(daily_msg, 0)
 
@@ -241,9 +260,11 @@ class MessageProcessor:
         ## Endgültige Verarbeitung: Normalisieren, im Coordinator aktualisieren und HA-Status aktualisieren
         
         # Normalisiere den Wert, falls erforderlich
-        # Keep the watt-hour resolution of the accumulated electrical meter.
-        if msgname == "NASA_OUTDOOR_CONTROL_WATTMETER_ALL_UNIT_ACCUM":
-            value = msgvalue
+        # Keep the watt-hour (0.001 kWh) resolution of accumulated electrical and heat meters
+        # and their derived daily/mode counters; round for display only in SensorEntity.
+        decimals = self._value_decimals(msgname)
+        if decimals is not None and isinstance(msgvalue, float):
+            value = round(msgvalue, decimals)
         else:
             value = self._normalize_value(msgvalue)
         payload = {"value": value, "nasa_name": msgname}
@@ -272,7 +293,10 @@ class MessageProcessor:
         self.coordinator.confirm_write(msgname, msgvalue)
         self.coordinator.confirm_read(msgname)
 
-        self.value_store[msgname] = {'val': msgvalue, 'dt': dt}
+        if msgname in self._preserve_store_on_rollback:
+            self._preserve_store_on_rollback.discard(msgname)
+        else:
+            self.value_store[msgname] = {'val': msgvalue, 'dt': dt}
         if msgname in DELTA_SOURCES:
             self._prune_mode_history()
         self.last_dt = dt
@@ -375,23 +399,113 @@ class MessageProcessor:
         return 0
 
     
+    @staticmethod
+    def _now():
+        from datetime import timezone as _tz
+        dt = datetime.now(_tz.utc)
+        if dt.tzinfo is _tz.utc:
+            return dt.astimezone()
+        return dt
+
+    @staticmethod
+    def _elapsed_seconds(start_dt, end_dt):
+        if start_dt.tzinfo is not None and end_dt.tzinfo is not None:
+            return end_dt.timestamp() - start_dt.timestamp()
+        if start_dt.tzinfo is not None:
+            start_dt = start_dt.replace(tzinfo=None)
+        if end_dt.tzinfo is not None:
+            end_dt = end_dt.replace(tzinfo=None)
+        return (end_dt - start_dt).total_seconds()
+
+    @staticmethod
+    def _local_day_start(dt):
+        from datetime import timezone as _tz
+        if dt.tzinfo is None:
+            return dt.replace(hour=0, minute=0, second=0, microsecond=0)
+        if isinstance(dt.tzinfo, _tz):
+            return datetime(dt.year, dt.month, dt.day).astimezone()
+        return datetime(dt.year, dt.month, dt.day, tzinfo=dt.tzinfo)
+
+    @staticmethod
+    def _value_decimals(msgname):
+        if msgname in INTEGER_COUNTERS:
+            return 0
+        if msgname in MILLI_KWH_MESSAGES:
+            return 3
+        return None
+
+    @classmethod
+    def _source_precision(cls, msgname):
+        decimals = cls._value_decimals(msgname) or 2
+        return 10 ** decimals, decimals
+
+    @staticmethod
+    def _add_units(base_val, add_units, scale, decimals):
+        return round((round(base_val * scale) + add_units) / scale, decimals)
+
+    def _split_units(self, carry_key, units, dhw_seconds, heat_seconds):
+        if units <= 0:
+            return 0, 0
+        total_s = dhw_seconds + heat_seconds
+        if total_s <= 0 or dhw_seconds <= 0:
+            return 0, units
+        if heat_seconds <= 0:
+            return units, 0
+        carry = self._split_carry.get(carry_key, 0.0)
+        exact_dhw = units * (dhw_seconds / total_s) + carry
+        dhw_units = max(0, min(units, round(exact_dhw)))
+        self._split_carry[carry_key] = exact_dhw - dhw_units
+        return dhw_units, units - dhw_units
+
+    def _restore_mode_inputs(self, dt):
+        if 'ENUM_IN_FSV_3011' not in self.value_store:
+            norm = self._normalize_name('ENUM_IN_FSV_3011')
+            for platform in ('select', PLATFORM_SENSOR):
+                entry = self.coordinator.data.get(platform, {}).get(norm, {})
+                if entry.get('value') is not None:
+                    self.value_store['ENUM_IN_FSV_3011'] = {
+                        'val': entry['value'],
+                        'dt': entry.get('nasa_last_seen') or dt,
+                    }
+                    break
+        if not self._mode_initialized and 'NASA_DHW_VALVE' not in self.value_store:
+            norm = self._normalize_name('NASA_DHW_VALVE')
+            entry = self.coordinator.data.get(PLATFORM_SENSOR, {}).get(norm, {})
+            val = entry.get('value')
+            if val in ('ROOM', 'TANK'):
+                valve_dt = entry.get('nasa_last_seen') or dt
+                self.value_store['NASA_DHW_VALVE'] = {'val': val, 'dt': valve_dt}
+                self.dhw_power_store = {'val': 'ON' if val == 'TANK' else 'OFF', 'dt': valve_dt}
+                self._mode_initialized = True
+
     def _update_mode(self, msgvalue, dt):
-        if all(k in self.value_store for k in ['NASA_DHW_VALVE', 'ENUM_IN_FSV_3011']):
-            tmpval = 'ON' if msgvalue == 'TANK' else 'OFF'
-            if self.dhw_power_store.get('val') != tmpval:
-                self._mode_history.append((
-                    datetime.fromisoformat(dt), self.dhw_power_store['val'] == 'ON', tmpval == 'ON',
-                ))
-                if self.coordinator.extended_logging:
-                    self._logger.info(f"Updating DHW/HEAT mode to {msgvalue} based on DHW_POWER change from {self.dhw_power_store.get('val')} to {msgvalue}")
-                self.dhw_power_store['val'] = tmpval
-                self.dhw_power_store['dt'] = dt
+        if msgvalue not in ('ROOM', 'TANK'):
+            return
+        self._restore_mode_inputs(dt)
+        tmpval = 'ON' if msgvalue == 'TANK' else 'OFF'
+        if not self._mode_initialized and 'NASA_DHW_VALVE' not in self.value_store:
+            self.dhw_power_store = {'val': tmpval, 'dt': dt}
+            self._mode_initialized = True
+            return
+        self._mode_initialized = True
+        if self.dhw_power_store.get('val') != tmpval:
+            self._mode_history.append((
+                datetime.fromisoformat(dt), self.dhw_power_store['val'] == 'ON', tmpval == 'ON',
+            ))
+            if self.coordinator.extended_logging:
+                self._logger.info(f"Updating DHW/HEAT mode to {msgvalue} based on DHW_POWER change from {self.dhw_power_store.get('val')} to {msgvalue}")
+            self.dhw_power_store['val'] = tmpval
+            self.dhw_power_store['dt'] = dt
 
     def _mode_durations(self, start, end):
         current_dhw = self.dhw_power_store['val'] == 'ON'
-        if self.set_mode is not None or self.value_store['ENUM_IN_FSV_3011']['val'] == 'No':
+        total_seconds = self._elapsed_seconds(start, end)
+        if self.set_mode is not None or self.value_store.get('ENUM_IN_FSV_3011', {}).get('val') == 'No':
             mode = self.set_mode == 'DHW' if self.set_mode is not None else current_dhw
-            return {mode: (end - start).total_seconds(), not mode: 0}
+            return {mode: total_seconds, not mode: 0}
+
+        if not self._mode_history and (self._mode_initialized or self.dhw_power_store.get('dt') == self._init_dt):
+            return {current_dhw: total_seconds, not current_dhw: 0}
 
         changes = self._mode_history or [(
             datetime.fromisoformat(self.dhw_power_store['dt']), not current_dhw, current_dhw,
@@ -400,22 +514,28 @@ class MessageProcessor:
         mode = changes[0][1]
         cursor = start
         for timestamp, previous_mode, next_mode in changes:
-            if timestamp <= start:
+            if self._elapsed_seconds(timestamp, start) >= 0:
                 mode = next_mode
-            elif timestamp <= end:
-                durations[mode] += (timestamp - cursor).total_seconds()
+            elif self._elapsed_seconds(timestamp, end) >= 0:
+                durations[mode] += self._elapsed_seconds(cursor, timestamp)
                 cursor = timestamp
                 mode = next_mode
             else:
                 break
-        durations[mode] += (end - cursor).total_seconds()
+        durations[mode] += self._elapsed_seconds(cursor, end)
         return durations
 
     def _prune_mode_history(self):
         timestamps = [self.value_store.get(key, {}).get('dt') for key in DELTA_SOURCES]
         if all(timestamps):
-            earliest = min(datetime.fromisoformat(timestamp) for timestamp in timestamps)
-            self._mode_history = [change for change in self._mode_history if change[0] > earliest]
+            parsed = [datetime.fromisoformat(timestamp) for timestamp in timestamps]
+            earliest = parsed[0]
+            for item in parsed[1:]:
+                if self._elapsed_seconds(earliest, item) < 0:
+                    earliest = item
+            self._mode_history = [
+                change for change in self._mode_history if self._elapsed_seconds(earliest, change[0]) > 0
+            ]
     
     async def _initialize_mode_energy_totals(self, dt):
         skip_delta = self._mode_total_baselines_pending
@@ -452,6 +572,7 @@ class MessageProcessor:
                     await self.protocol_message(cop_sensor, None)
 
     async def _handle_mode_delta(self, msgname, msgvalue, dt):
+        self._restore_mode_inputs(dt)
         await self._initialize_mode_energy_totals(dt)
         skip_targets = self._mode_total_baselines_pending.intersection(DELTA_SOURCES[msgname][:2])
         self._mode_total_baselines_pending.difference_update(skip_targets)
@@ -502,47 +623,61 @@ class MessageProcessor:
 
         old_dt = datetime.fromisoformat(old['dt'])
         new_dt = datetime.fromisoformat(dt)
-        delta_time = (new_dt - old_dt).total_seconds()
-        delta = round(msgvalue - old['val'], 2)
-        if delta < 0 or delta_time <= 0:
+        delta_time = self._elapsed_seconds(old_dt, new_dt)
+        if delta_time <= 0:
             return
-        total_delta = 0 if skip_total_delta else delta
-        daily_delta = 0 if skip_daily_delta else delta
-        day_start = new_dt.replace(hour=0, minute=0, second=0, microsecond=0)
-        if old_dt < day_start:
-            daily_delta = round(daily_delta * (new_dt - day_start).total_seconds() / delta_time, 2)
+
+        scale, decimals = self._source_precision(msgname)
+        old_units = round(old['val'] * scale)
+        new_units = round(msgvalue * scale)
+        delta_units = new_units - old_units
+        if delta_units < 0:
+            if not (new_units == 0 or msgvalue < old['val'] * (1 - COUNTER_RESET_DROP)):
+                # Small negative correction: preserve previous high-water value_store entry to prevent double-counting.
+                self._preserve_store_on_rollback.add(msgname)
+            return
+
+        total_units = 0 if skip_total_delta else delta_units
+        daily_units = 0 if skip_daily_delta else delta_units
+        day_start = self._local_day_start(new_dt)
+        if self._elapsed_seconds(old_dt, day_start) > 0:
+            today_seconds = max(0.0, self._elapsed_seconds(day_start, new_dt))
+            daily_units = round(daily_units * today_seconds / delta_time)
 
         target_dhw, target_heat, daily_dhw, daily_heat, daily = DELTA_SOURCES[msgname]
         try:
             dhw_val = self.value_store.get(target_dhw, {}).get('val')
             heat_val = self.value_store.get(target_heat, {}).get('val')
-            daily_dhw_val = round(self.value_store.get(daily_dhw, {}).get('val', 0) or 0, 2)
-            daily_heat_val = round(self.value_store.get(daily_heat, {}).get('val', 0) or 0, 2)
-            daily_val = round(self.value_store.get(daily, {}).get('val', 0) or 0, 2)
+            daily_dhw_val = round(self.value_store.get(daily_dhw, {}).get('val', 0) or 0, decimals)
+            daily_heat_val = round(self.value_store.get(daily_heat, {}).get('val', 0) or 0, decimals)
+            daily_val = round(self.value_store.get(daily, {}).get('val', 0) or 0, decimals)
         except Exception as e:
             self._logger.error(f"Error retrieving values for mode delta calculation: {e}")
             return
 
         try:    
-            await self.protocol_message(daily, daily_val + daily_delta)
+            await self.protocol_message(daily, self._add_units(daily_val, daily_units, scale, decimals))
         except Exception as e:
             self._logger.error(f"Error updating daily total for {daily}: {e}")
             traceback.print_exc()
 
         durations = self._mode_durations(old_dt, new_dt)
-        today_start = max(old_dt, day_start)
+        today_start = day_start if self._elapsed_seconds(old_dt, day_start) > 0 else old_dt
         daily_durations = self._mode_durations(today_start, new_dt)
-        daily_seconds = (new_dt - today_start).total_seconds()
-        total_dhw_delta = round(total_delta * durations[True] / delta_time, 2)
-        total_heat_delta = round(total_delta - total_dhw_delta, 2)
-        daily_dhw_delta = round(daily_delta * daily_durations[True] / daily_seconds, 2) if daily_seconds > 0 else 0
-        daily_heat_delta = round(daily_delta - daily_dhw_delta, 2)
+        total_dhw_units, total_heat_units = self._split_units(
+            (msgname, 'total'), total_units, durations[True], durations[False]
+        )
+        daily_dhw_units, daily_heat_units = self._split_units(
+            (msgname, 'daily'), daily_units, daily_durations[True], daily_durations[False]
+        )
         if dhw_val is not None:
-            await self.protocol_message(target_dhw, round(dhw_val + (0 if target_dhw in skip_targets else total_dhw_delta), 2))
+            add_dhw = 0 if target_dhw in skip_targets else total_dhw_units
+            await self.protocol_message(target_dhw, self._add_units(dhw_val, add_dhw, scale, decimals))
         if heat_val is not None:
-            await self.protocol_message(target_heat, round(heat_val + (0 if target_heat in skip_targets else total_heat_delta), 2))
-        await self.protocol_message(daily_dhw, round(daily_dhw_val + daily_dhw_delta, 2))
-        await self.protocol_message(daily_heat, round(daily_heat_val + daily_heat_delta, 2))
+            add_heat = 0 if target_heat in skip_targets else total_heat_units
+            await self.protocol_message(target_heat, self._add_units(heat_val, add_heat, scale, decimals))
+        await self.protocol_message(daily_dhw, self._add_units(daily_dhw_val, daily_dhw_units, scale, decimals))
+        await self.protocol_message(daily_heat, self._add_units(daily_heat_val, daily_heat_units, scale, decimals))
             
 
     async def _handle_operation_status(self, msgvalue):
@@ -611,7 +746,11 @@ class MessageProcessor:
     async def _set_counter_value(self, counter_name, value):
         if counter_name not in SETTABLE_COUNTERS:
             raise ValueError(f"{counter_name} is not a settable counter")
-        value = int(value) if counter_name in INTEGER_COUNTERS else round(float(value), 2)
+        decimals = self._value_decimals(counter_name)
+        if decimals == 0:
+            value = int(value)
+        else:
+            value = round(float(value), decimals if decimals is not None else 2)
         self._missing_mode_totals.discard(counter_name)
         await self.protocol_message(counter_name, value)
         self._logger.info(f"Counter {counter_name} set to {value}")
@@ -631,6 +770,8 @@ class MessageProcessor:
             self._logger.info(f"Disabled DHW/HEAT mode tracking")
         elif tool_name == "reset_daily_counters" or tool_name == "reset_all_counters":
             self._daily_baselines_pending.update(DELTA_SOURCES)
+            for src in DELTA_SOURCES:
+                self._split_carry.pop((src, 'daily'), None)
             await self.protocol_message("NASA_EHSSENTINEL_DAILY_MINUTES_ACTIVE_DHW_MODE", 0) 
             await self.protocol_message("NASA_EHSSENTINEL_DAILY_MINUTES_ACTIVE_HEAT_MODE", 0)
             await self.protocol_message("NASA_EHSSENTINEL_DAILY_MINUTES_ACTIVE", 0) 
@@ -647,6 +788,8 @@ class MessageProcessor:
 
             if tool_name == "reset_all_counters":
                 self._mode_energy_baselines_pending.update(DELTA_SOURCES)
+                for src in DELTA_SOURCES:
+                    self._split_carry.pop((src, 'total'), None)
                 await self.protocol_message("NASA_EHSSENTINEL_TOTAL_MINUTES_ACTIVE_DHW_MODE", 0)
                 await self.protocol_message("NASA_EHSSENTINEL_TOTAL_MINUTES_ACTIVE_HEAT_MODE", 0)
                 await self.protocol_message("NASA_EHSSENTINEL_TOTAL_CONSUMED_POWER_DHW_MODE", 0) 

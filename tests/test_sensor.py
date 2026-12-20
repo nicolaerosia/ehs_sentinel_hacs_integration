@@ -228,6 +228,17 @@ class SensorRestoreTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.sensor.available)
         self.assertEqual(self.sensor.extra_state_attributes["nasa_name"], self.nasa_name)
 
+    def test_kwh_sensors_suggest_two_decimal_display_precision_without_truncating_native_value(self):
+        key = "ehsSentinelDailyConsumedPowerHeatMode"
+        nasa_name = "NASA_EHSSENTINEL_DAILY_CONSUMED_POWER_HEAT_MODE"
+        self.coordinator.nasa_repo[nasa_name] = {"hass_opts": {"unit": "kWh"}}
+        self.coordinator.data["sensor"][key] = {"value": 12.345, "seen_once": True}
+        sensor = type(self.sensor)(self.coordinator, key, nasa_name)
+
+        self.assertEqual(sensor.native_value, 12.345)
+        self.assertEqual(sensor._attr_suggested_display_precision, 2)
+        self.assertFalse(hasattr(self.sensor, "_attr_suggested_display_precision"))
+
 
 if __name__ == "__main__":
     unittest.main()
